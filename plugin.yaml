@@ -1,0 +1,36 @@
+api_version: 1
+name: sail
+lerd: ">=1.38"
+version: 0.1.0
+description: Bring a Laravel Sail project's database and MinIO or RustFS files into lerd
+docs: DOCS.md
+icon: icon.svg
+
+# lerd sail:import, beside lerd's own `lerd sail ...` that runs vendor/bin/sail
+commands:
+  - name: import
+    usage: "Import the database and MinIO or RustFS files from Sail: import [--db-name] [--db-user] [--db-password] [--bucket] [--skip-s3] [--no-stop] [--yes]"
+    run: bin/import
+
+site_commands:
+  - name: import
+    label: Import from Sail
+    description: Replace this site's lerd database with the one in its Sail stack, after a snapshot, and copy Sail's MinIO or RustFS files into lerd
+    confirm: true
+    run: bin/import
+    timeout: 1h
+
+mcp:
+  skill: SKILL.md
+  tools:
+    - name: import
+      description: Replace a lerd site's database with the one in the project's Laravel Sail Docker stack, after a before-sail-import snapshot, and copy Sail's MinIO or RustFS files into lerd's S3. Starts and stops Sail's data services itself
+      input_schema:
+        type: object
+        required: [site]
+        properties:
+          site: {type: string}
+          db_name: {type: string, description: The Sail database, when Sail holds several}
+          skip_s3: {type: boolean, description: Leave Sail's MinIO or RustFS files alone}
+      run: bin/import
+      timeout: 10m

@@ -1,0 +1,188 @@
+#!/usr/bin/env node
+// lerd sail:import [--db-name n] [--db-user u] [--db-password p] [--bucket b]
+//   [--skip-s3] [--no-stop] [--yes]
+// Brings a Laravel Sail project's database, and its MinIO files, into lerd:
+// starts only Sail's data services on ports clear of lerd's, dumps the
+// database, imports it into the site's lerd database after a snapshot, mirrors
+// MinIO through lerd s3:import, then stops Sail again.
+const fs = require('node:fs');
+const path = require('node:path');
+const readline = require('node:readline/promises');
+const { spawnSync } = require('node:child_process');
+const { parseArgs, mcpInput } = require('../lib/args');
+const { site: findSite, lerd } = require('../lib/lerd');
+const { parseEnv, engineOf, findDbService, dbCredentials, findStorage, prepare, pickDatabase } = require('../lib/compose');
+
+const COMPOSE_FILES = ['docker-compose.yml', 'docker-compose.yaml', 'compose.yaml', 'compose.yml'];
+
+// Podman announces its external compose provider on every call; it says
+// nothing about the import and would bury the real error.
+const COMPOSE_ENV = { ...process.env, PODMAN_COMPOSE_WARNING_LOGS: 'false' };
+const ANSI = /\x1b\[[0-9;]*m/g;
+
+function run(bin, args, opts = {}) {
+  const r = spawnSync(bin, args, { encoding: 'utf8', maxBuffer: 64 << 20, env: COMPOSE_ENV, ...opts });
+  if (r.error) throw r.error;
+  if (typeof r.stderr === 'string') r.stderr = r.stderr.replace(ANSI, '');
+  return r;
+}
+
+function composeRuntime() {
+  for (const bin of ['docker', 'podman']) {
+    try {
+      if (run(bin, ['compose', 'version'], { stdio: 'ignore' }).status === 0) return bin;
+    } catch {}
+  }
+  throw new Error("neither 'docker compose' nor 'podman compose' works here; Sail needs one of them");
+}
+
+function readEnv(file) {
+  return fs.existsSync(file) ? parseEnv(fs.readFileSync(file, 'utf8')) : {};
+}
+
+async function confirm(question, yes) {
+  if (yes) return true;
+  // Without a terminal the caller already agreed: the dashboard asks before a
+  // site command runs, and an assistant is told to ask first.
+  if (!process.stdin.isTTY) return true;
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  const answer = await rl.question(question + ' [y/N] ');
+  rl.close();
+  return /^y(es)?$/i.test(answer.trim());
+}
+
+async function main(opts) {
+  const name = opts._[0] || process.env.LERD_SITE;
+  if (!name) throw new Error('run it inside the linked Sail project, or name the site');
+  const site = await findSite(name);
+  const dir = site.path;
+  const composeFile = COMPOSE_FILES.map((f) => path.join(dir, f)).find((f) => fs.existsSync(f));
+  if (!composeFile) throw new Error(`no docker-compose.yml in ${dir}`);
+
+  const target = (site.services || []).find((s) => /^(mysql|mariadb|postgres)(-|$)/.test(s));
+  if (!target || !site.db_database) throw new Error(`${site.name} has no MySQL or PostgreSQL database in lerd yet; run lerd env in the project first`);
+
+  // lerd env keeps the project's original .env as .env.before_lerd, and that
+  // one holds what Sail's containers were created with.
+  const envFile = ['.env.before_lerd', '.env'].map((f) => path.join(dir, f)).find((f) => fs.existsSync(f));
+  const sailEnv = envFile ? readEnv(envFile) : {};
+  const bin = composeRuntime();
+  const base = ['compose', '--project-directory', dir, '-f', composeFile, ...(envFile ? ['--env-file', envFile] : [])];
+  const cfgOut = run(bin, [...base, 'config', '--format', 'json']);
+  if (cfgOut.status !== 0) throw new Error(`reading ${path.basename(composeFile)}: ${cfgOut.stderr.trim()}`);
+  const cfg = JSON.parse(cfgOut.stdout.slice(cfgOut.stdout.indexOf('{')));
+
+  const connection = sailEnv.DB_CONNECTION || 'mysql';
+  const dbService = findDbService(cfg, connection);
+  if (!dbService) throw new Error(`no ${connection} service in ${path.basename(composeFile)}`);
+  const engine = engineOf(connection);
+  const creds = { user: 'sail', password: 'password', ...(dbCredentials(cfg.services[dbService]) || {}) };
+  if (opts['db-user']) creds.user = opts['db-user'];
+  if (opts['db-password']) creds.password = opts['db-password'];
+
+  const s3Wanted = !opts['skip-s3'] && (String(sailEnv.FILESYSTEM_DISK).toLowerCase() === 's3' || 'AWS_ENDPOINT' in sailEnv);
+  const { remapped, stripped } = prepare(cfg);
+  const storage = s3Wanted ? findStorage(cfg) : null;
+
+  const tmp = path.join(process.env.LERD_PLUGIN_DATA, 'tmp');
+  fs.mkdirSync(tmp, { recursive: true });
+  const tempCompose = path.join(tmp, `${site.name}.compose.json`);
+  fs.writeFileSync(tempCompose, JSON.stringify(cfg));
+  const compose = ['compose', '--project-directory', dir, '-f', tempCompose];
+
+  if (stripped.length) console.log(`leaving out the ports of ${stripped.join(', ')}`);
+  for (const [from, to] of Object.entries(remapped)) console.log(`moving Sail's port ${from} to ${to}`);
+  const services = [dbService, ...(storage ? [storage.service] : [])];
+  console.log(`starting Sail's ${services.join(' and ')}`);
+  const exec = (args, extra = {}) => run(bin, [...compose, 'exec', '-T', ...args], extra);
+  const pw = engine === 'mysql' ? ['-e', `MYSQL_PWD=${creds.password}`] : ['-e', `PGPASSWORD=${creds.password}`];
+  const sql = (q) =>
+    engine === 'mysql'
+      ? exec([...pw, dbService, 'mysql', '-h', '127.0.0.1', '-u', creds.user, '-N', '-B', '-e', q])
+      : exec([...pw, dbService, 'psql', '-U', creds.user, '-d', 'postgres', '-tA', '-c', q]);
+
+  try {
+    const up = run(bin, [...compose, 'up', '-d', '--no-deps', '--force-recreate', ...services], { stdio: ['ignore', 'inherit', 'pipe'] });
+    process.stderr.write(up.stderr || '');
+    if (up.status !== 0) {
+      // docker compose speaks to Podman only through its API socket, which is
+      // off by default on most installs.
+      const err = up.stderr || '';
+    let hint = '';
+    if (/podman\.sock/.test(err) || bin === 'podman') hint = '; with Podman, docker compose needs its socket: systemctl --user start podman.socket';
+    // MinIO stopped publishing its images, so an old Sail stack may not pull it.
+    if (storage && /(denied|unauthorized)/i.test(err) && /minio/i.test(err)) hint = `; MinIO's image could not be pulled, as MinIO no longer publishes it. Import the database alone with --skip-s3`;
+    throw new Error('Sail did not start' + hint);
+    }
+
+    console.log(`waiting for Sail's ${dbService}`);
+    const ready = Date.now() + 90_000;
+    while (sql('SELECT 1').status !== 0) {
+      if (Date.now() > ready) throw new Error(`Sail's ${dbService} did not answer within 90s; check --db-user and --db-password`);
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+
+    const listed = sql(engine === 'mysql' ? 'SHOW DATABASES' : 'SELECT datname FROM pg_database WHERE NOT datistemplate');
+    const database = pickDatabase(listed.stdout.split('\n').map((l) => l.trim()), { wanted: opts['db-name'], envName: sailEnv.DB_DATABASE });
+    const counted =
+      engine === 'mysql'
+        ? sql(`SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='${database.replace(/'/g, "''")}'`)
+        : exec([...pw, dbService, 'psql', '-U', creds.user, '-d', database, '-tA', '-c', "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='public'"]);
+    const tables = Number(counted.stdout.trim()) || 0;
+
+    if (!tables) {
+      console.log(`Sail's ${database} has no tables, so lerd's ${site.db_database} is left as it is`);
+    } else if (await confirm(`Sail's ${database} has ${tables} tables. Replace lerd's ${site.db_database} with it? A snapshot of it is taken first.`, opts.yes)) {
+      const dump = path.join(tmp, `${site.name}.sql`);
+      console.log(`dumping ${database} from Sail`);
+      const fd = fs.openSync(dump, 'w', 0o600);
+      try {
+        const args =
+          engine === 'mysql'
+            ? [...pw, dbService, 'mysqldump', '--no-tablespaces', '--single-transaction', '--routines', '--triggers', '-h', '127.0.0.1', '-u', creds.user, database]
+            : [...pw, dbService, 'pg_dump', '--no-owner', '--no-privileges', '-U', creds.user, database];
+        const r = exec(args, { stdio: ['ignore', fd, 'pipe'] });
+        if (r.status !== 0) throw new Error(`dumping ${database}: ${r.stderr.trim()}`);
+      } finally {
+        fs.closeSync(fd);
+      }
+      try {
+        lerd(['db:create', site.db_database, '-s', target], dir);
+        lerd(['db:snapshot', 'before-sail-import', '-s', target, '-d', site.db_database], dir);
+        lerd(['db:import', dump, '--fresh', '-s', target, '-d', site.db_database], dir);
+      } finally {
+        fs.rmSync(dump, { force: true });
+      }
+      console.log(`the database lerd held before is the newest before-sail-import snapshot: lerd db:snapshots lists it, lerd db:restore <name> brings it back`);
+    } else {
+      console.log('database import skipped');
+    }
+
+    if (s3Wanted && !storage) console.log('the project uses S3 but Sail runs no MinIO or RustFS, so no files were copied');
+    if (storage) {
+      // The bucket lerd env gave the site, or one named after its database.
+      const to = readEnv(path.join(dir, '.env')).AWS_BUCKET || site.db_database;
+      const bucket = opts.bucket || sailEnv.AWS_BUCKET;
+      console.log(`copying Sail's ${storage.service} files into lerd's bucket ${to}`);
+      lerd(['s3:import', '--endpoint', `127.0.0.1:${storage.port}`, '--access-key', storage.user, '--secret-key', storage.password, ...(bucket ? ['--bucket', bucket] : []), '--to', to], dir);
+    }
+  } finally {
+    if (opts['no-stop']) {
+      console.log('leaving Sail running (--no-stop)');
+    } else {
+      console.log('stopping Sail');
+      run(bin, [...compose, 'down'], { stdio: ['ignore', 'inherit', 'inherit'] });
+    }
+    fs.rmSync(tempCompose, { force: true });
+  }
+  console.log(`${site.name}: imported from Sail`);
+}
+
+const input = mcpInput();
+const opts = input
+  ? { _: [input.site], 'db-name': input.db_name, 'skip-s3': input.skip_s3 }
+  : parseArgs(process.argv.slice(2), ['skip-s3', 'no-stop', 'yes']);
+main(opts).catch((e) => {
+  console.error(e.message);
+  process.exit(1);
+});
