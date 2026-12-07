@@ -1,7 +1,7 @@
 api_version: 1
 name: sail
 lerd: ">=1.38"
-version: 0.1.0
+version: 0.1.1
 description: Bring a Laravel Sail project's database and MinIO or RustFS files into lerd
 docs: DOCS.md
 icon: icon.svg
